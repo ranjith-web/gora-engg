@@ -85,6 +85,7 @@ export function toPayload(q) {
       .filter((s) => s.items.length),
     terms: q.terms,
     note: q.note.trim(),
+    customerCode: findCustomer(q.to)?.code || null,  // for the file name
   };
 }
 

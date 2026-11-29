@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import Response
@@ -12,9 +13,45 @@ DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.docu
 DOCX_RESPONSE = {200: {"content": {DOCX_MIME: {}}, "description": "The quotation as a Word file"}}
 
 
+IST = timezone(timedelta(hours=5, minutes=30))  # the server's clock is UTC
+
+
+def _filename_part(text: str, limit: int = 60) -> str:
+    """Text made safe for a file name on Windows and Mac (and for an HTTP header).
+    Inch marks become '' as in the hand-made file names: 20” -> 20''."""
+    text = re.sub(r'[”“"]', "''", text or "").replace("’", "'").replace("‘", "'")
+    text = re.sub(r"[\\/:*?<>|\x00-\x1f]", " ", text)
+    text = text.encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", text).strip(" .")[:limit].strip(" .")
+
+
+def _customer_code(q: Quotation) -> str:
+    """The customer's short name, e.g. MRF-TVT; else made from the name ("M/s. MRF LTD.," -> MRF)."""
+    if q.customer_code:
+        return q.customer_code
+    words = re.sub(r"(?i)\bm/s\.?|\b(ltd|limited|pvt|private|co|company|inc)\b\.?|[.,]", " ", q.to.name).split()
+    return " ".join(words)
+
+
+def _filename(q: Quotation) -> str:
+    """Named like the hand-made quotations:
+    Gora 20''- Quotation MRF-TVT-574-15_ 2200097852-29-11-2026_19-05-with letter pad.docx
+    (drum size, customer code, drum number, PO number from the first drum, then the
+    date and time of download in Indian time; a file name can't contain ':')."""
+    drum = q.drums[0] if q.drums else None
+    size = _filename_part(drum.size if drum else "")
+    ref = "-".join(p for p in (_filename_part(_customer_code(q)), _filename_part(drum.number if drum else "")) if p)
+    po = _filename_part(drum.po_no if drum else "")
+    if po:
+        ref = f"{ref}_ {po}" if ref else po
+    head = f"Gora {size}- Quotation" if size else "Gora - Quotation"
+    stamp = datetime.now(IST).strftime("%d-%m-%Y_%H-%M")
+    pad = "with letter pad" if q.letterhead else "without letter pad"
+    return f"{head} {ref}-{stamp}-{pad}.docx" if ref else f"{head}-{stamp}-{pad}.docx"
+
+
 def _docx_response(q: Quotation) -> Response:
-    customer = re.sub(r"[^A-Za-z0-9]+", "_", q.to.name).strip("_") or "Customer"
-    filename = f"Quotation_{customer}_{q.date:%d-%m-%Y}.docx"
+    filename = _filename(q)
     return Response(
         content=build_quotation_docx(q),
         media_type=DOCX_MIME,

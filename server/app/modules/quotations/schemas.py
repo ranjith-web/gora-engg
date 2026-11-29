@@ -57,6 +57,8 @@ class Quotation(Model):
     # printed on pre-printed letter pad paper and signed by hand.
     letterhead: bool = Field(True, description="Include the letterhead heading and the website band at the foot")
     signature: bool = Field(True, description="Include the scanned signature")
+    customer_code: Optional[str] = Field(
+        None, description="Customer short name for the file name, e.g. MRF-TVT (MRF, Thiruvottiyur plant)")
 
     @property
     def total(self) -> Decimal:
