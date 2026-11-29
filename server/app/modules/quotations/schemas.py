@@ -53,6 +53,10 @@ class Quotation(Model):
     sections: List[Section] = Field(..., min_length=1)
     terms: Terms = Terms()
     note: str = "All defective items will be returned."
+    # Print options. Turned off, the space is left blank, so the quotation can be
+    # printed on pre-printed letter pad paper and signed by hand.
+    letterhead: bool = Field(True, description="Include the letterhead heading and the website band at the foot")
+    signature: bool = Field(True, description="Include the scanned signature")
 
     @property
     def total(self) -> Decimal:

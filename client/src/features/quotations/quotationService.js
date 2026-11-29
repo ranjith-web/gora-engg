@@ -17,9 +17,10 @@ const saveBlob = (blob, filename) => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-// FastAPI returns validation errors as JSON, but we asked for a blob — read it back.
+// FastAPI returns errors as JSON (read back from a blob for file downloads).
 const readError = async (err) => {
   const data = err.response?.data;
+  if (data && typeof data.detail === "string") return data.detail;
   if (data instanceof Blob) {
     try {
       const body = JSON.parse(await data.text());
@@ -37,6 +38,18 @@ const readError = async (err) => {
 };
 
 export const quotationService = {
+  /** Upload an existing quotation .docx; returns { quotation, warnings }. */
+  async parseDocx(file) {
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const res = await api.post("/quotations/parse", form, { timeout: SLOW_REQUEST_MS });
+      return res.data;
+    } catch (err) {
+      throw new Error(await readError(err));
+    }
+  },
+
   async downloadDocx(payload) {
     try {
       const res = await api.post("/quotations/docx", payload, { responseType: "blob", timeout: SLOW_REQUEST_MS });

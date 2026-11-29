@@ -88,27 +88,30 @@ export function toPayload(q) {
   };
 }
 
-// ---- draft kept in this browser so a refresh doesn't lose work ----
-const DRAFT_KEY = "gora.quotationDraft.v1";
-
-export function loadDraft() {
-  try {
-    const raw = localStorage.getItem(DRAFT_KEY);
-    if (!raw) return null;
-    const q = JSON.parse(raw);
-    // Re-issue row ids so they never collide with new rows.
-    q.drums = q.drums.map((d) => ({ ...d, id: uid() }));
-    q.sections = q.sections.map((s) => ({ ...s, id: uid(), items: s.items.map((i) => ({ ...i, id: uid() })) }));
-    return q;
-  } catch {
-    return null;
-  }
+/** Data read from an uploaded quotation (POST /quotations/parse) -> form state.
+ *  The date is set to today: an opened quotation is the starting point for a new one. */
+export function fromParsed(p) {
+  const base = newQuotation();
+  const sections = (p.sections || []).map((s) => ({
+    id: uid(),
+    title: s.title || "",
+    items: (s.items?.length ? s.items : [{}]).map((i) => ({ id: uid(), description: i.description || "", amount: i.amount ?? "" })),
+  }));
+  return {
+    ...base,
+    to: { name: p.to?.name || "", address: p.to?.address || "" },
+    subject: p.subject || "",
+    drums: (p.drums || []).map((d) => ({ ...emptyDrum(), ...d, poDate: d.poDate || "", id: uid() })),
+    intro: p.intro ?? base.intro,
+    sections: sections.length ? sections : base.sections,
+    terms: { ...base.terms, ...(p.terms || {}) },
+    note: p.note ?? base.note,
+  };
 }
 
-export function saveDraft(q) {
-  try { localStorage.setItem(DRAFT_KEY, JSON.stringify(q)); } catch { /* storage unavailable */ }
-}
+/** True when the form has anything worth keeping. */
+export const hasContent = (q) =>
+  Boolean(q.subject.trim() || q.to.name.trim() || q.sections.some((s) => s.items.some((i) => String(i.description).trim() || String(i.amount).trim())));
 
-export function clearDraft() {
-  try { localStorage.removeItem(DRAFT_KEY); } catch { /* storage unavailable */ }
-}
+// Remove the draft older versions of this page saved in the browser.
+try { localStorage.removeItem("gora.quotationDraft.v1"); } catch { /* storage unavailable */ }

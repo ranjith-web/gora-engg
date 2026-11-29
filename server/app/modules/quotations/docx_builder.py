@@ -12,17 +12,22 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from app.config import BRAND, BRAND_LIGHT, COMPANY, TEXT_MUTED
+from app.config import BRAND_LIGHT, COMPANY
 
 from .schemas import Quotation
 
 ASSETS = Path(__file__).resolve().parents[2] / "assets"
-LOGO = ASSETS / "logo.png"
+# The company letter pad heading (logo, name, address, contacts and the red band).
+LETTERHEAD = ASSETS / "letterhead.jpg"
 # Scanned signature (signature.png or signature.jpg); left blank if neither exists.
 SIGNATURE = next((p for p in (ASSETS / "signature.png", ASSETS / "signature.jpg") if p.exists()), None)
 
-BODY_FONT = "Arial"
-HEAD_FONT = "Rockwell Extra Bold"  # falls back to a serif if not installed
+BODY_FONT = "Tahoma"  # same font and sizes as the hand-made Word quotations
+FONT_SIZE = 8
+# Table rows as in the hand-made quotations: exact 8.2pt lines, rows at least 9.2pt tall.
+TABLE_LINE_PT = 8.2
+TABLE_ROW_PT = 9.2
+TITLE_SIZE = 10
 CONTENT_WIDTH = Cm(18)
 
 
@@ -160,6 +165,7 @@ def grid_borders(table, size_eighths: int = 8):
 def cell_text(cell, text="", *, bold=False, align=WD_ALIGN_PARAGRAPH.LEFT, size=None):
     p = cell.paragraphs[0]
     tight(p, align=align)
+    p.paragraph_format.line_spacing = Pt(TABLE_LINE_PT)  # a length means "exactly"
     if text:
         run(p, text, bold=bold, size=size)
     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
@@ -172,7 +178,9 @@ def grid_table(doc, rows: int, widths: List):
     t.alignment = WD_TABLE_ALIGNMENT.CENTER
     set_widths(t, widths)
     grid_borders(t, 10)
-    cell_padding(t, top=0.03, bottom=0.03)
+    cell_padding(t)
+    for row in t.rows:
+        row.height, row.height_rule = Pt(TABLE_ROW_PT), WD_ROW_HEIGHT_RULE.AT_LEAST
     return t
 
 
@@ -188,57 +196,59 @@ def paginate(table):
 
 # ---------- letterhead ----------
 
-def letterhead(section):
-    """Letterhead in the page header and website band in the page footer,
-    so both repeat on every page. One 3-column table with merged cells and no
-    nesting (renders correctly in Word, LibreOffice and Google Docs; Apple
-    Pages flattens tables inside headers).
+PAGE_TOP_CM = 0.5  # gap above the letterhead picture
+LETTERHEAD_W, LETTERHEAD_H = 1826, 301  # pixels of assets/letterhead.jpg
+
+
+def letterhead_paragraph(p, section, content_top_cm: float):
+    """Fill `p` with the full-width letterhead picture, followed by enough space
+    that the text below starts `content_top_cm` from the top of the paper.
+
+    The paragraph reaches into the side margins with negative indents; the
+    picture's own white space lines the logo up with the 1.5cm text margin.
     """
-    header = section.header
-    header.is_linked_to_previous = False
-    first = header.paragraphs[0]  # python-docx always starts a header with an empty paragraph
-    run(tight(first), "", size=1)
-    t = header.add_table(rows=3, cols=3, width=CONTENT_WIDTH)
-    no_borders(t)
-    set_widths(t, [Cm(3.3), Cm(8.2), Cm(6.5)])
-    cell_padding(t, left=0, right=0.1)
+    tight(p)
+    fmt = p.paragraph_format
+    fmt.left_indent, fmt.right_indent = -section.left_margin, -section.right_margin
+    height_cm = 21 * LETTERHEAD_H / LETTERHEAD_W
+    fmt.space_after = Cm(max(0, content_top_cm - PAGE_TOP_CM - height_cm))
+    p.add_run().add_picture(str(LETTERHEAD), width=section.page_width)
 
-    logo = t.cell(0, 0).merge(t.cell(2, 0))
-    logo.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-    if LOGO.exists():
-        tight(logo.paragraphs[0]).add_run().add_picture(str(LOGO), width=Cm(3.0))
 
-    name = t.cell(0, 1).merge(t.cell(0, 2))
-    run(tight(name.paragraphs[0]), COMPANY["name"], bold=True, size=25, font=HEAD_FONT, hex_color=BRAND)
-    spec = t.cell(1, 1).merge(t.cell(1, 2))
-    run(tight(spec.paragraphs[0], after=3), COMPANY["specialist"], bold=True, size=10,
-        font="Cambria", hex_color=TEXT_MUTED)
-
-    contacts = [f"GSTIN : {COMPANY['gstin']}", f"Cell : {COMPANY['cell']}", f"Email : {COMPANY['email']}"]
-    for cell, lines in ((t.cell(2, 1), COMPANY["address_lines"]), (t.cell(2, 2), contacts)):
-        for i, line in enumerate(lines):
-            p = cell.paragraphs[0] if i == 0 else cell.add_paragraph()
-            run(tight(p), line, size=9.5, hex_color=TEXT_MUTED, bold=True)
-
-    # The coloured band under the letterhead: a thin shaded one-cell table.
-    band = header.add_table(rows=1, cols=1, width=CONTENT_WIDTH)
-    no_borders(band)
-    set_widths(band, [CONTENT_WIDTH])
-    cell_padding(band)
-    tr = band.rows[0]
-    tr.height = Cm(0.25)
-    tr.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
-    _set(tr.cells[0]._tc.get_or_add_tcPr(), "w:shd", **{"w:val": "clear", "w:color": "auto", "w:fill": BRAND})
-    run(tight(tr.cells[0].paragraphs[0]), "", size=1)
-    run(tight(header.add_paragraph()), "", size=1)  # a header must end with a paragraph
-
-    footer = section.footer
+def website_footer(footer):
     footer.is_linked_to_previous = False
-    section.footer_distance = Cm(0.6)
     fp = tight(footer.paragraphs[0], align=WD_ALIGN_PARAGRAPH.CENTER)
     shade_paragraph(fp, BRAND_LIGHT)
     run(fp, "Website: ", bold=True, size=12, hex_color="FFFFFF")
     run(fp, COMPANY["website"], size=12, hex_color="FFFFFF")
+
+
+def letterhead(doc, section, content_top_cm: float):
+    """The letter pad heading on every page and the website band at the foot.
+
+    Page 1 has the picture at the top of the body, as on the original letter
+    pad: Word shows header contents faded on screen, so a heading in the
+    header looks dull. Pages 2+ get the same picture from the page header
+    (the "different first page" setting), which pushes their text down below it.
+    """
+    section.top_margin = Cm(PAGE_TOP_CM)
+    section.header_distance = Cm(PAGE_TOP_CM)
+    section.footer_distance = Cm(0.6)
+    section.different_first_page_header_footer = True
+
+    first = section.first_page_header
+    first.is_linked_to_previous = False
+    blank = tight(first.paragraphs[0])
+    blank.paragraph_format.line_spacing = Pt(1)
+
+    header = section.header
+    header.is_linked_to_previous = False
+    letterhead_paragraph(header.paragraphs[0], section, content_top_cm)
+
+    website_footer(section.footer)
+    website_footer(section.first_page_footer)
+
+    letterhead_paragraph(doc.add_paragraph(), section, content_top_cm)
 
 
 # ---------- terms + signature, pinned to the bottom of the last page ----------
@@ -293,31 +303,10 @@ def closing_block(doc, q: Quotation, signature: Optional[Path]):
     run(tight(sign.add_paragraph()), COMPANY["signatory"], bold=True, underline=True)
 
 
-# ---------- one-page fit ----------
+# ---------- page layout ----------
 
-TOP_MARGIN_CM = 4.5  # room for the letterhead in the page header
-BOTTOM_MARGIN_CM = 1.6
-# A4 body height left between the letterhead and the footer, in points.
-BODY_HEIGHT_PT = (29.7 - TOP_MARGIN_CM - BOTTOM_MARGIN_CM) / 2.54 * 72
-# Everything that isn't an item row: title, To/Sir/SUB, drum table, intro,
-# section titles, terms, note and the signature block (measured at 10pt).
-FIXED_PT = 345
-LINE = 1.15  # Arial line height relative to font size
-
-
-def fit_font_size(q: Quotation) -> float:
-    """Largest table font (10pt down to 8pt) that keeps the quotation on one page.
-
-    Longer quotations use 10pt and continue on the next page; the letterhead,
-    footer and table heading row repeat there automatically."""
-    for size in (10, 9.5, 9, 8.5, 8):
-        chars_per_line = int(13 * 28.35 / (size * 0.5))  # description column is 13cm
-        lines = len(q.sections) + 1  # header rows + TOTAL row
-        lines += sum(1 + len(i.description) // chars_per_line for s in q.sections for i in s.items)
-        fixed = FIXED_PT * size / 10
-        if fixed + lines * (size * LINE + 2.5) <= BODY_HEIGHT_PT:  # calibrated against Word
-            return size
-    return 10  # won't fit on one page anyway: use the normal size and let it flow onto page 2
+TOP_MARGIN_CM = 4.5  # where the text starts on each page, below the letterhead
+BOTTOM_MARGIN_CM = 1.2  # just clears the website band in the footer
 
 
 # ---------- body ----------
@@ -327,20 +316,23 @@ def build_quotation_docx(q: Quotation, signature: Optional[Path] = SIGNATURE) ->
     style = doc.styles["Normal"]
     style.font.name = BODY_FONT
     style.element.rPr.rFonts.set(qn("w:eastAsia"), BODY_FONT)
-    fs = fit_font_size(q)
-    style.font.size = Pt(fs)
+    style.font.size = Pt(FONT_SIZE)
 
     sec = doc.sections[0]
     sec.page_width, sec.page_height = Cm(21), Cm(29.7)
     sec.left_margin = sec.right_margin = Cm(1.5)
     sec.top_margin, sec.bottom_margin = Cm(TOP_MARGIN_CM), Cm(BOTTOM_MARGIN_CM)
-    sec.header_distance = Cm(0.5)
-    letterhead(sec)
+    if q.letterhead:
+        letterhead(doc, sec, TOP_MARGIN_CM)
+    # Without it the same space stays blank, so the text lands below the heading
+    # when printed on pre-printed letter pad paper.
+    if not q.signature:
+        signature = None  # leaves room to sign by hand
 
     indent = Cm(1)
 
     run(tight(doc.add_paragraph(), before=4, align=WD_ALIGN_PARAGRAPH.CENTER),
-        "QUOTATION", bold=True, underline=True, size=13)
+        "QUOTATION", bold=True, underline=True, size=TITLE_SIZE)
     run(tight(doc.add_paragraph(), after=2, align=WD_ALIGN_PARAGRAPH.RIGHT), dmy(q.date))
 
     run(tight(doc.add_paragraph()), "To")
@@ -384,7 +376,7 @@ def build_quotation_docx(q: Quotation, signature: Optional[Path] = SIGNATURE) ->
             r = t.rows[-1].cells
             cell_text(r[0])
             cell_text(r[1], "TOTAL", bold=True, align=WD_ALIGN_PARAGRAPH.RIGHT)
-            cell_text(r[2], inr(q.total, grouped=True), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, size=fs + 1)
+            cell_text(r[2], inr(q.total, grouped=True), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
 
     closing_block(doc, q, signature)
     run(tight(doc.add_paragraph()), "", size=1)  # anchor paragraph for the floating closing block

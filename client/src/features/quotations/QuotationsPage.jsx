@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import PageHeader from "../../components/ui/PageHeader";
 import { quotationService } from "./quotationService";
 import { CUSTOMERS, customerKey, findCustomer } from "./customers";
 import {
-  clearDraft, emptyDrum, emptyItem, emptySection, formatINR, grandTotal, loadDraft,
-  newQuotation, saveDraft, sectionTotal, toPayload, validate,
+  emptyDrum, emptyItem, emptySection, formatINR, fromParsed, grandTotal, hasContent,
+  newQuotation, sectionTotal, toPayload, validate,
 } from "./quotationForm";
 
 const field = "w-full rounded-md border hairline bg-white px-3 py-2 text-sm text-ink placeholder:text-stone-400 focus:border-accent-brand focus:outline-none focus:ring-2 focus:ring-accent-brand/15";
@@ -30,12 +30,26 @@ const RemoveIcon = () => (
 );
 
 export default function QuotationsPage() {
-  const [q, setQ] = useState(() => loadDraft() || newQuotation());
+  // Always starts empty; nothing is kept after a refresh.
+  const [q, setQ] = useState(newQuotation);
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState([]);
   const selected = findCustomer(q.to);
+  const fileInput = useRef(null);
+  const [opening, setOpening] = useState(false);
+  // What happened when an existing quotation was opened: { filename, warnings, customer }
+  const [imported, setImported] = useState(null);
+  // Letterhead + signature on/off; kept when starting a new quotation or opening another one.
+  const [branded, setBranded] = useState(true);
 
-  useEffect(() => { saveDraft(q); }, [q]);
+  // Refreshing or closing the tab loses the form, so ask first when it has entries.
+  const dirty = hasContent(q);
+  useEffect(() => {
+    if (!dirty) return undefined;
+    const warn = (e) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
   // ---- immutable update helpers ----
   const patch = (changes) => setQ((s) => ({ ...s, ...changes }));
@@ -48,9 +62,36 @@ export default function QuotationsPage() {
 
   const reset = () => {
     if (!window.confirm("Clear this quotation and start a new one?")) return;
-    clearDraft();
     setQ(newQuotation());
     setErrors([]);
+    setImported(null);
+  };
+
+  const openExisting = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // allow choosing the same file again
+    if (!file) return;
+    if (hasContent(q) && !window.confirm(`Replace the current form with “${file.name}”?`)) return;
+    setOpening(true);
+    const t = toast.loading(`Reading ${file.name}…`);
+    try {
+      const { quotation, warnings } = await quotationService.parseDocx(file);
+      const next = fromParsed(quotation);
+      setQ(next);
+      setErrors([]);
+      setImported({
+        filename: file.name,
+        warnings,
+        originalDate: quotation.date,
+        unknownCustomer: next.to.name && !findCustomer(next.to) ? next.to : null,
+      });
+      toast.success(`Loaded ${file.name}. Review the details, then download.`, { id: t });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      toast.error(err.message, { id: t, duration: 8000 });
+    } finally {
+      setOpening(false);
+    }
   };
 
   const download = async (e) => {
@@ -64,7 +105,7 @@ export default function QuotationsPage() {
     setBusy(true);
     const t = toast.loading("Generating quotation… the first one after a while can take up to a minute.");
     try {
-      const filename = await quotationService.downloadDocx(toPayload(q));
+      const filename = await quotationService.downloadDocx({ ...toPayload(q), letterhead: branded, signature: branded });
       toast.success(`Downloaded ${filename}`, { id: t });
     } catch (err) {
       toast.error(err.message, { id: t, duration: 8000 });
@@ -85,8 +126,36 @@ export default function QuotationsPage() {
       <PageHeader
         title="New quotation"
         subtitle="Fill in the details and download the quotation as a Word file on the company letterhead."
-        action={<button type="button" onClick={reset} className={btnGhost}>Start new</button>}
+        action={
+          <div className="flex gap-2">
+            <input ref={fileInput} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" className="hidden" onChange={openExisting} />
+            <button type="button" onClick={() => fileInput.current?.click()} disabled={opening} className={btnGhost}>
+              {opening ? "Opening…" : "Open existing quotation"}
+            </button>
+            <button type="button" onClick={reset} className={btnGhost}>Start new</button>
+          </div>
+        }
       />
+
+      {imported && (
+        <div role="status" className="mb-6 rounded-lg border border-accent-light/60 bg-accent-soft p-4 text-sm text-ink">
+          <div className="flex items-start justify-between gap-3">
+            <p>
+              Loaded from <span className="font-semibold">{imported.filename}</span>. Edit anything below, then download a new Word file.
+              {imported.originalDate && <> The date is set to today (original: {imported.originalDate.split("-").reverse().join("-")}).</>}
+            </p>
+            <button type="button" aria-label="Dismiss" className={btnRemove} onClick={() => setImported(null)}><RemoveIcon /></button>
+          </div>
+          {(imported.unknownCustomer || imported.warnings.length > 0) && (
+            <ul className="mt-2 space-y-1 text-amber-800">
+              {imported.unknownCustomer && (
+                <li>• The customer “{imported.unknownCustomer.name}{imported.unknownCustomer.address ? `, ${imported.unknownCustomer.address}` : ""}” isn’t in your saved list — select a customer below.</li>
+              )}
+              {imported.warnings.map((w) => <li key={w}>• {w}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
 
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
         <div className="space-y-6">
@@ -258,11 +327,20 @@ export default function QuotationsPage() {
               </ul>
             )}
 
+            <label className="mt-5 flex cursor-pointer items-start gap-2.5 border-t hairline pt-4 text-sm">
+              <input type="checkbox" checked={branded} onChange={(e) => setBranded(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-stone-300 accent-accent-brand" />
+              <span>
+                <span className="font-medium text-ink">Include letterhead &amp; signature</span>
+                <span className="block text-xs text-stone-500">Leave off to print on letter pad paper and sign by hand</span>
+              </span>
+            </label>
+
             <button type="submit" disabled={busy}
               className="mt-5 w-full rounded-md bg-accent-brand px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60">
               {busy ? "Generating…" : "Download Word file"}
             </button>
-            <p className="mt-3 text-xs leading-relaxed text-stone-500">Your entries are saved in this browser until you click “Start new”.</p>
+            <p className="mt-3 text-xs leading-relaxed text-stone-500">Entries are not saved — refreshing the page clears the form.</p>
           </div>
         </aside>
       </div>
