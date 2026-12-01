@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import PageHeader from "../../components/ui/PageHeader";
 import { quotationService } from "./quotationService";
+import SavedQuotationsDialog from "./SavedQuotationsDialog";
+import { savedStore } from "./savedStore";
 import { CUSTOMERS, customerKey, findCustomer } from "./customers";
 import {
-  emptyDrum, emptyItem, emptySection, formatINR, fromParsed, grandTotal, hasContent,
-  newQuotation, sectionTotal, toPayload, validate,
+  emptyDrum, emptyItem, emptySection, formatINR, fromParsed, fromSaved, grandTotal, hasContent,
+  newQuotation, sectionTotal, toPayload, toSaveData, validate,
 } from "./quotationForm";
 
 const field = "w-full rounded-md border hairline bg-white px-3 py-2 text-sm text-ink placeholder:text-stone-400 focus:border-accent-brand focus:outline-none focus:ring-2 focus:ring-accent-brand/15";
@@ -42,8 +44,17 @@ export default function QuotationsPage() {
   // Letterhead + signature on/off; kept when starting a new quotation or opening another one.
   const [branded, setBranded] = useState(true);
 
-  // Refreshing or closing the tab loses the form, so ask first when it has entries.
-  const dirty = hasContent(q);
+  // The saved quotation being edited: { id, snapshot } (snapshot = JSON of what was saved), or null.
+  const [saved, setSaved] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [showSaved, setShowSaved] = useState(false);
+  const closeSaved = useCallback(() => setShowSaved(false), []);
+  const snapshot = JSON.stringify(toSaveData(q, branded));
+  // Changes that would be lost: anything typed, unless it matches what was last saved.
+  const dirty = hasContent(q) && snapshot !== saved?.snapshot;
+  const confirmDiscard = (what) => !dirty || window.confirm(`You have unsaved changes. ${what}`);
+
+  // Refreshing or closing the tab loses unsaved changes, so ask first.
   useEffect(() => {
     if (!dirty) return undefined;
     const warn = (e) => { e.preventDefault(); e.returnValue = ""; };
@@ -61,17 +72,71 @@ export default function QuotationsPage() {
     mapSection(sid, (x) => ({ ...x, items: x.items.map((i) => (i.id === iid ? { ...i, [k]: v } : i)) }));
 
   const reset = () => {
-    if (!window.confirm("Clear this quotation and start a new one?")) return;
+    if (!confirmDiscard("Discard them and start a new quotation?")) return;
     setQ(newQuotation());
     setErrors([]);
     setImported(null);
+    setSaved(null);
+  };
+
+  const save = async (asNew = false) => {
+    if (!hasContent(q)) {
+      toast.error("Nothing to save yet — fill in the quotation first.");
+      return;
+    }
+    setSaving(true);
+    const data = toSaveData(q, branded);
+    try {
+      const row = await savedStore.save(data, asNew ? null : saved?.id);
+      setSaved({ id: row.id, snapshot: JSON.stringify(data) });
+      toast.success(asNew || !saved ? "Quotation saved." : "Changes saved.");
+    } catch (err) {
+      toast.error(err.message, { duration: 8000 });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Ctrl+S / Cmd+S saves.
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const openSaved = async (id) => {
+    if (id === saved?.id && !dirty) { setShowSaved(false); return; }
+    if (!confirmDiscard("Discard them and open the saved quotation?")) return;
+    const t = toast.loading("Opening…");
+    try {
+      const row = await savedStore.get(id);
+      const next = fromSaved(row.data);
+      const letterhead = row.data.letterhead ?? true;
+      setQ(next);
+      setBranded(letterhead);
+      setSaved({ id: row.id, snapshot: JSON.stringify(toSaveData(next, letterhead)) });
+      setErrors([]);
+      setImported(null);
+      setShowSaved(false);
+      toast.success(`Opened “${row.subject || "Untitled"}”.`, { id: t });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      toast.error(err.message, { id: t, duration: 8000 });
+    }
   };
 
   const openExisting = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = ""; // allow choosing the same file again
     if (!file) return;
-    if (hasContent(q) && !window.confirm(`Replace the current form with “${file.name}”?`)) return;
+    if (!confirmDiscard(`Discard them and open “${file.name}”?`)) return;
     setOpening(true);
     const t = toast.loading(`Reading ${file.name}…`);
     try {
@@ -79,6 +144,7 @@ export default function QuotationsPage() {
       const next = fromParsed(quotation);
       setQ(next);
       setErrors([]);
+      setSaved(null); // a new quotation until it is saved
       setImported({
         filename: file.name,
         warnings,
@@ -124,10 +190,11 @@ export default function QuotationsPage() {
       onKeyDown={(e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") e.preventDefault(); }}
     >
       <PageHeader
-        title="New quotation"
-        subtitle="Fill in the details and download the quotation as a Word file on the company letterhead."
+        title={saved ? "Saved quotation" : "New quotation"}
+        subtitle="Fill in the details, save the quotation, and download it as a Word file on the company letterhead."
         action={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => setShowSaved(true)} className={btnGhost}>Saved quotations</button>
             <input ref={fileInput} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" className="hidden" onChange={openExisting} />
             <button type="button" onClick={() => fileInput.current?.click()} disabled={opening} className={btnGhost}>
               {opening ? "Opening…" : "Open existing quotation"}
@@ -340,10 +407,35 @@ export default function QuotationsPage() {
               className="mt-5 w-full rounded-md bg-accent-brand px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60">
               {busy ? "Generating…" : "Download Word file"}
             </button>
-            <p className="mt-3 text-xs leading-relaxed text-stone-500">Entries are not saved — refreshing the page clears the form.</p>
+
+            <div className="mt-3 flex gap-2">
+              <button type="button" onClick={() => save()} disabled={saving}
+                className="flex-1 rounded-md border border-accent-brand bg-white px-4 py-2.5 text-sm font-semibold text-accent-brand transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-60">
+                {saving ? "Saving…" : saved ? "Save changes" : "Save"}
+              </button>
+              {saved && (
+                <button type="button" onClick={() => save(true)} disabled={saving} title="Keep the saved one as it is and save this as a new quotation"
+                  className="rounded-md border hairline bg-white px-3 py-2.5 text-xs font-semibold text-stone-700 transition-colors hover:border-accent-brand hover:text-accent-brand disabled:opacity-60">
+                  Save as new
+                </button>
+              )}
+            </div>
+            <p role="status" className="mt-3 text-xs leading-relaxed text-stone-500">
+              {!saved && (hasContent(q) ? "Not saved yet — refreshing the page clears the form." : "Saved quotations are kept in this browser.")}
+              {saved && (dirty ? <span className="font-medium text-amber-700">Unsaved changes.</span> : "All changes saved.")}
+              {" "}<span className="whitespace-nowrap">Shortcut: Ctrl/⌘ + S.</span>
+            </p>
           </div>
         </aside>
       </div>
+
+      <SavedQuotationsDialog
+        open={showSaved}
+        currentId={saved?.id}
+        onClose={closeSaved}
+        onOpen={openSaved}
+        onDeleted={(id) => { if (id === saved?.id) setSaved(null); }}
+      />
     </form>
   );
 }

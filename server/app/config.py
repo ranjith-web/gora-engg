@@ -16,6 +16,4 @@ COMPANY = {
 }
 
 # Letterhead colours (hex, no #)
-BRAND = "B5847F"
-BRAND_LIGHT = "D9A9A6"
-TEXT_MUTED = "A8908C"
+BRAND_RED = "7B1509"  # the maroon of the letterhead picture; assets/footer.png uses it too

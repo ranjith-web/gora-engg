@@ -110,6 +110,15 @@ export function fromParsed(p) {
   };
 }
 
+/** A saved quotation (its `data`) -> form state, keeping its own date. */
+export function fromSaved(data) {
+  return { ...fromParsed(data), date: data.date || today() };
+}
+
+/** What gets saved: the quotation details plus the letterhead choice. Comparing
+ *  two of these tells whether the form has changed since it was saved. */
+export const toSaveData = (q, letterhead) => ({ ...toPayload(q), letterhead });
+
 /** True when the form has anything worth keeping. */
 export const hasContent = (q) =>
   Boolean(q.subject.trim() || q.to.name.trim() || q.sections.some((s) => s.items.some((i) => String(i.description).trim() || String(i.amount).trim())));

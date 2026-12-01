@@ -1,5 +1,6 @@
 """Builds the quotation .docx on the Gora Engineering Works letterhead."""
 import io
+import itertools
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -12,13 +13,15 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from app.config import BRAND_LIGHT, COMPANY
+from app.config import COMPANY
 
 from .schemas import Quotation
 
 ASSETS = Path(__file__).resolve().parents[2] / "assets"
 # The company letter pad heading (logo, name, address, contacts and the red band).
 LETTERHEAD = ASSETS / "letterhead.jpg"
+# The maroon "Website: www.goraengg.com" band at the foot of each page (full paper width).
+FOOTER = ASSETS / "footer.png"
 # Scanned signature (signature.png or signature.jpg); left blank if neither exists.
 SIGNATURE = next((p for p in (ASSETS / "signature.png", ASSETS / "signature.jpg") if p.exists()), None)
 
@@ -82,23 +85,6 @@ def tight(p, before=0, after=0, align=None, indent=None):
     if indent is not None:
         pf.left_indent = indent
     return p
-
-
-def shade_paragraph(p, fill: str):
-    shd = OxmlElement("w:shd")
-    shd.set(qn("w:val"), "clear")
-    shd.set(qn("w:color"), "auto")
-    shd.set(qn("w:fill"), fill)
-    p._p.get_or_add_pPr().append(shd)
-
-
-def bottom_border(p, hex_: str, size_eighths: int = 36):
-    pbdr = OxmlElement("w:pBdr")
-    b = OxmlElement("w:bottom")
-    for k, v in {"w:val": "single", "w:sz": str(size_eighths), "w:space": "1", "w:color": hex_}.items():
-        b.set(qn(k), v)
-    pbdr.append(b)
-    p._p.get_or_add_pPr().append(pbdr)
 
 
 def no_borders(table):
@@ -207,79 +193,128 @@ def letterhead_paragraph(p, section, content_top_cm: float):
     The paragraph reaches into the side margins with negative indents; the
     picture's own white space lines the logo up with the 1.5cm text margin.
     """
+    full_width_paragraph(p, section)
+    height_cm = 21 * LETTERHEAD_H / LETTERHEAD_W
+    p.paragraph_format.space_after = Cm(max(0, content_top_cm - PAGE_TOP_CM - height_cm))
+    p.add_run().add_picture(str(LETTERHEAD), width=section.page_width)
+    return p
+
+
+FOOTER_H_CM = 0.75  # height of assets/footer.png at full page width
+FOOTER_BOTTOM_CM = 0.3  # gap between the band and the paper's bottom edge
+
+
+def full_width_paragraph(p, section):
+    """`p` reaching out to both paper edges (negative indents into the side margins)."""
     tight(p)
     fmt = p.paragraph_format
     fmt.left_indent, fmt.right_indent = -section.left_margin, -section.right_margin
-    height_cm = 21 * LETTERHEAD_H / LETTERHEAD_W
-    fmt.space_after = Cm(max(0, content_top_cm - PAGE_TOP_CM - height_cm))
-    p.add_run().add_picture(str(LETTERHEAD), width=section.page_width)
+    return p
 
 
-def website_footer(footer):
-    footer.is_linked_to_previous = False
-    fp = tight(footer.paragraphs[0], align=WD_ALIGN_PARAGRAPH.CENTER)
-    shade_paragraph(fp, BRAND_LIGHT)
-    run(fp, "Website: ", bold=True, size=12, hex_color="FFFFFF")
-    run(fp, COMPANY["website"], size=12, hex_color="FFFFFF")
+_pinned_ids = itertools.count(1001)
+
+
+def pin_picture(run_, path: Path, width, x, y):
+    """Add a picture to the run, floating at (x, y) from the page's top-left corner,
+    in front of the text. (python-docx only makes inline pictures, so the inline
+    one is rebuilt as an anchored one.)"""
+    run_.add_picture(str(path), width=width)
+    drawing = run_._r.find(qn("w:drawing"))
+    inline = drawing[0]
+    parts = {child.tag.split("}")[1]: child for child in inline}
+    anchor = OxmlElement("wp:anchor")
+    for k, v in {"distT": 0, "distB": 0, "distL": 0, "distR": 0, "simplePos": 0, "relativeHeight": 2,
+                 "behindDoc": 0, "locked": 1, "layoutInCell": 1, "allowOverlap": 1}.items():
+        anchor.set(k, str(v))
+    simple = OxmlElement("wp:simplePos")
+    simple.set("x", "0")
+    simple.set("y", "0")
+    anchor.append(simple)
+    for tag, offset in (("wp:positionH", x), ("wp:positionV", y)):
+        pos = OxmlElement(tag)
+        pos.set("relativeFrom", "page")
+        off = OxmlElement("wp:posOffset")
+        off.text = str(int(offset))
+        pos.append(off)
+        anchor.append(pos)
+    anchor.append(parts["extent"])
+    effect = parts.get("effectExtent")
+    if effect is None:  # (an lxml element without children is falsy, so no `or` here)
+        effect = OxmlElement("wp:effectExtent")
+        for k in ("l", "t", "r", "b"):
+            effect.set(k, "0")
+    anchor.append(effect)
+    anchor.append(OxmlElement("wp:wrapNone"))
+    for name in ("docPr", "cNvGraphicFramePr", "graphic"):
+        if name in parts:
+            anchor.append(parts[name])
+    parts["docPr"].set("id", str(next(_pinned_ids)))  # unique among the document's pictures
+    drawing.replace(inline, anchor)
 
 
 def letterhead(doc, section, content_top_cm: float):
-    """The letter pad heading on every page and the website band at the foot.
+    """The letter pad heading on every page and the website band at the foot,
+    both across the full paper width.
 
-    Page 1 has the picture at the top of the body, as on the original letter
-    pad: Word shows header contents faded on screen, so a heading in the
-    header looks dull. Pages 2+ get the same picture from the page header
-    (the "different first page" setting), which pushes their text down below it.
+    Word shows header and footer contents faded on screen, so on page 1 (the
+    whole quotation, usually) both pictures are in the page body instead: the
+    heading at the top of the text and the band pinned to the bottom of the
+    page. Pages 2+ get the same pictures from their header and footer (the
+    "different first page" setting); the header pushes their text down below it.
     """
     section.top_margin = Cm(PAGE_TOP_CM)
     section.header_distance = Cm(PAGE_TOP_CM)
-    section.footer_distance = Cm(0.6)
+    section.footer_distance = Cm(FOOTER_BOTTOM_CM)
     section.different_first_page_header_footer = True
 
-    first = section.first_page_header
-    first.is_linked_to_previous = False
-    blank = tight(first.paragraphs[0])
-    blank.paragraph_format.line_spacing = Pt(1)
+    for part in (section.first_page_header, section.first_page_footer):  # page 1: in the body instead
+        part.is_linked_to_previous = False
+        tight(part.paragraphs[0]).paragraph_format.line_spacing = Pt(1)
 
+    # Pages 2+: the letterhead as an inline picture in the header, which pushes the
+    # text down below it in every app; the band pinned to the paper edges in the
+    # footer (Apple Pages ignores the negative indents of a full-width footer paragraph).
     header = section.header
     header.is_linked_to_previous = False
     letterhead_paragraph(header.paragraphs[0], section, content_top_cm)
 
-    website_footer(section.footer)
-    website_footer(section.first_page_footer)
+    footer = section.footer
+    footer.is_linked_to_previous = False
+    fp = tight(footer.paragraphs[0])
+    fp.paragraph_format.line_spacing = Pt(1)
+    band_top = section.page_height - Cm(FOOTER_BOTTOM_CM + FOOTER_H_CM)
+    pin_picture(fp.add_run(), FOOTER, section.page_width, 0, band_top)
 
-    letterhead_paragraph(doc.add_paragraph(), section, content_top_cm)
+    top = letterhead_paragraph(doc.add_paragraph(), section, content_top_cm)
+    pin_picture(top.add_run(), FOOTER, section.page_width, 0, band_top)
 
 
-# ---------- terms + signature, pinned to the bottom of the last page ----------
+# ---------- terms + signature, right after the items ----------
 
-def pin_to_page_bottom(table):
-    """Float the table at the bottom of the page its anchor lands on.
-
-    Body text never overlaps it: if the items above run long, the block moves
-    to the bottom of the next page together with the end of the document.
-    """
-    _set(table._tbl.tblPr, "w:tblpPr", **{
-        "w:leftFromText": 0, "w:rightFromText": 0, "w:topFromText": Pt(4).twips, "w:bottomFromText": 0,
-        "w:vertAnchor": "margin", "w:horzAnchor": "margin", "w:tblpX": 0, "w:tblpYSpec": "bottom",
-    })
-    _set(table._tbl.tblPr, "w:tblOverlap", **{"w:val": "never"})
+def keep_together(table):
+    """Keep the whole table on one page: no row splits, and every row stays with
+    the next, so if it doesn't fit it moves to the next page as one block."""
+    rows = table.rows
+    for ri, row in enumerate(rows):
+        _set(row._tr.get_or_add_trPr(), "w:cantSplit")
+        if ri < len(rows) - 1:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    p.paragraph_format.keep_with_next = True
 
 
 def closing_block(doc, q: Quotation, signature: Optional[Path]):
     """Terms & conditions, note and signature as one borderless 2-column table
-    (merged rows for the full-width lines, no nesting)."""
+    (merged rows for the full-width lines, no nesting), just below the items."""
     terms = [("Delivery", q.terms.delivery), ("Payment", q.terms.payment), ("GST", q.terms.gst)]
     t = doc.add_table(rows=len(terms) + 3, cols=2)
     no_borders(t)
     set_widths(t, [Cm(3.2), Cm(14.8)])
     cell_padding(t, left=0)
-    pin_to_page_bottom(t)
-    for row in t.rows:
-        _set(row._tr.get_or_add_trPr(), "w:cantSplit")
 
     title = t.cell(0, 0).merge(t.cell(0, 1))
-    run(tight(title.paragraphs[0], after=2), "TERMS AND CONDITIONS:", bold=True)
+    run(tight(title.paragraphs[0], before=10, after=2), "TERMS AND CONDITIONS:", bold=True)
 
     for i, (label, value) in enumerate(terms, 1):
         cell_text(t.cell(i, 0), label).paragraph_format.left_indent = Cm(0.4)
@@ -301,12 +336,28 @@ def closing_block(doc, q: Quotation, signature: Optional[Path]):
     else:
         sig.paragraph_format.space_before = Pt(30)
     run(tight(sign.add_paragraph()), COMPANY["signatory"], bold=True, underline=True)
+    keep_together(t)
+
+
+def end_paragraph(doc):
+    """The paragraph Word needs after the last table, made 1pt tall and hidden,
+    so it can never spill onto an empty extra page when the table ends at the
+    bottom of a page."""
+    p = tight(doc.add_paragraph())
+    p.paragraph_format.line_spacing = Pt(1)  # a length means "exactly"
+    rpr = OxmlElement("w:rPr")  # formatting of the paragraph mark (last in pPr)
+    p._p.get_or_add_pPr().append(rpr)
+    rpr.append(OxmlElement("w:vanish"))
+    for tag in ("w:sz", "w:szCs"):
+        el = OxmlElement(tag)
+        el.set(qn("w:val"), "2")  # 1pt
+        rpr.append(el)
 
 
 # ---------- page layout ----------
 
 TOP_MARGIN_CM = 4.5  # where the text starts on each page, below the letterhead
-BOTTOM_MARGIN_CM = 1.2  # just clears the website band in the footer
+BOTTOM_MARGIN_CM = 1.2  # just clears the website band at the foot
 
 
 # ---------- body ----------
@@ -379,7 +430,7 @@ def build_quotation_docx(q: Quotation, signature: Optional[Path] = SIGNATURE) ->
             cell_text(r[2], inr(q.total, grouped=True), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
 
     closing_block(doc, q, signature)
-    run(tight(doc.add_paragraph()), "", size=1)  # anchor paragraph for the floating closing block
+    end_paragraph(doc)
 
     buf = io.BytesIO()
     doc.save(buf)
